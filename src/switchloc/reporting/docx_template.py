@@ -759,6 +759,82 @@ def _auto_fill_vars_from_model(vars_dict: dict, m) -> None:
             for c in ((f.get("best") or {}).get("selected") or [])
             if isinstance(c, dict)
         ]
+        # Resolve one trace for the selected feeder. Its switch-node membership
+        # is stronger evidence than a possibly abbreviated GIS feeder label.
+        _exact_traces = [
+            t for t in (getattr(getattr(m, "topo", None), "traces", []) or [])
+            if str(getattr(t, "feeder_key", "") or "").strip().casefold()
+            == str(primary or "").strip().casefold()
+        ]
+        _matching_traces = [
+            t for t in (getattr(getattr(m, "topo", None), "traces", []) or [])
+            if _feeder_matches(getattr(t, "feeder_key", ""), primary)
+        ]
+        _primary_trace = (_exact_traces or
+                          (_matching_traces if len(_matching_traces) == 1 else []))
+        _primary_trace = _primary_trace[0] if _primary_trace else None
+        # Existing device counts are feeder-specific and are deliberately not
+        # inferred from a different feeder or from proposed-study candidates.
+        _device_counts = {"recloser": 0, "sectionalizer": 0}
+        _feeder_reclosers = []
+        _net = getattr(m, "net", None)
+        _switches = getattr(_net, "switches", None) if _net is not None else None
+        if _switches is not None:
+            _trace_switch_nodes = set(getattr(_primary_trace, "switch_nodes", ()) or ())
+            for _switch in _switches:
+                _family = getattr(getattr(_switch, "family", None), "value",
+                                  getattr(_switch, "family", ""))
+                _node_id = str(getattr(_switch, "node_id", "") or "")
+                _belongs = bool(_node_id and _node_id in _trace_switch_nodes)
+                if not _belongs and not _trace_switch_nodes:
+                    _belongs = _feeder_matches(getattr(_switch, "feeder_name", ""), primary)
+                if not _belongs:
+                    continue
+                if _family in _device_counts:
+                    _device_counts[_family] += 1
+                if _family == "recloser":
+                    _feeder_reclosers.append(_switch)
+
+        def _unique_trace_path(target_node: str) -> list[str] | None:
+            """Return a unique shortest source-to-candidate path, if proven."""
+            trace = _primary_trace
+            graph = getattr(getattr(m, "topo", None), "graph", None)
+            source = str(getattr(trace, "source_node", "") or "")
+            if not trace or not graph or not source or not target_node:
+                return None
+            allowed_nodes = set(getattr(trace, "nodes", ()) or ())
+            allowed_edges = set(getattr(trace, "edges", ()) or ())
+            adjacency = getattr(graph, "adj", {}) or {}
+            if source not in allowed_nodes or target_node not in allowed_nodes:
+                return None
+            from collections import deque
+            queue = deque([source])
+            distance = {source: 0}
+            ways = {source: 1}
+            parent = {}
+            while queue:
+                current = queue.popleft()
+                for neighbor, edge_id in adjacency.get(current, ()):
+                    if neighbor not in allowed_nodes or edge_id not in allowed_edges:
+                        continue
+                    next_distance = distance[current] + 1
+                    if neighbor not in distance:
+                        distance[neighbor] = next_distance
+                        ways[neighbor] = ways[current]
+                        parent[neighbor] = current
+                        queue.append(neighbor)
+                    elif distance[neighbor] == next_distance:
+                        ways[neighbor] = min(2, ways[neighbor] + ways[current])
+            if target_node not in distance or ways.get(target_node) != 1:
+                return None
+            path = [target_node]
+            while path[-1] != source:
+                previous = parent.get(path[-1])
+                if previous is None:
+                    return None
+                path.append(previous)
+            return list(reversed(path))
+
         # keep display_name for UI: if no display, fallback to lookup
         if not display_name:
             display_name = primary
@@ -969,6 +1045,61 @@ def _auto_fill_vars_from_model(vars_dict: dict, m) -> None:
             vars_dict["موقعیت"] = vars_dict["موقعیت نصب"]
         if "موقعیت" in vars_dict and "موقعیت نصب" not in vars_dict:
             vars_dict["موقعیت نصب"] = vars_dict["موقعیت"]
+
+        # Dedicated sectionalizer-template fields. The calculated installation
+        # position follows this feeder's selected EENS candidate; existing
+        # device counts come only from that feeder's traced switch nodes.
+        _sectionalizer_location = "—"
+        if _primary_candidates:
+            _candidate = _primary_candidates[0]
+            _coord = _candidate.get("coord")
+            if _coord and len(_coord) == 2:
+                _sectionalizer_location = f"{float(_coord[0]):.0f}, {float(_coord[1]):.0f}"
+            else:
+                _sectionalizer_location = str(_candidate.get("node") or "—")
+        elif not _study_feeders:
+            _sectionalizer_location = str(vars_dict.get("موقعیت نصب") or "—")
+        if not str(vars_dict.get("موقعیت نصب سکشنالایزر") or "").strip():
+            vars_dict["موقعیت نصب سکشنالایزر"] = _sectionalizer_location
+
+        for _key, _family in (("تعداد ریکلوزر فیدر", "recloser"),
+                              ("تعداد سکشنالایزر فیدر", "sectionalizer")):
+            if not str(vars_dict.get(_key) or "").strip():
+                vars_dict[_key] = (str(_device_counts[_family])
+                                   if _switches is not None else "—")
+        if not str(vars_dict.get("موقعیت ریکلوزر بالادست") or "").strip():
+            _upstream_location = "—"
+            _candidate_node = (str(_primary_candidates[0].get("node") or "")
+                               if _primary_candidates else "")
+            _path = _unique_trace_path(_candidate_node)
+            if _path:
+                _recloser_by_node = {
+                    str(getattr(_switch, "node_id", "") or ""): _switch
+                    for _switch in _feeder_reclosers
+                }
+                # The closest recloser before the proposed sectionalizer on a
+                # uniquely traced radial path is its upstream recloser.
+                _path_reclosers = [node for node in _path[:-1]
+                                   if node in _recloser_by_node]
+                if _path_reclosers:
+                    _upstream = _recloser_by_node[_path_reclosers[-1]]
+                    _node_id = _path_reclosers[-1]
+                    _coord = None
+                    try:
+                        _coord = m.node_coord(_node_id)
+                    except Exception:
+                        try:
+                            _graph = getattr(getattr(m, "topo", None), "graph", None)
+                            _node = _graph.nodes.get(_node_id) if _graph else None
+                            _coord = getattr(_node, "coord", None)
+                        except Exception:
+                            pass
+                    if _coord and len(_coord) == 2:
+                        _upstream_location = f"{float(_coord[0]):.0f}, {float(_coord[1]):.0f}"
+                    else:
+                        _upstream_location = (str(getattr(_upstream, "local_name", "") or "")
+                                              or _node_id or "—")
+            vars_dict["موقعیت ریکلوزر بالادست"] = _upstream_location
 
         if "نام پست" not in vars_dict:
             if " - " in primary:

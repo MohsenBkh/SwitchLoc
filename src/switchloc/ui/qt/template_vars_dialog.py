@@ -277,6 +277,9 @@ def get_template_vars(parent, study_model=None, selected_template: str | None = 
     has_recl = TEMPLATE_RECL in templates
     has_sec = TEMPLATE_SEC in templates
     has_sect = TEMPLATE_SECT in templates
+    if (has_sect and TEMPLATE_SECT in templates and TEMPLATE_SEC in templates
+            and templates[TEMPLATE_SECT] != templates[TEMPLATE_SEC]):
+        rb_sec.setText("سکسیونر / سکشنالایزر")
     # sectionalizer shares disconnector template if dedicated not present (alias added in _find_templates)
     # So has_sec counts for sectionalizer; keep both enabled separately for UI clarity
     # If only has_sect alias, then has_sec is True anyway

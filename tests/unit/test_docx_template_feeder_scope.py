@@ -6,7 +6,7 @@ from docx import Document
 
 from switchloc.reporting.docx_template import (_auto_fill_vars_from_model,
                                                 _fill_tables_from_model,
-                                                apply_template)
+                                                apply_template, extract_variables)
 from switchloc.reporting.template_values import (
     FEEDER_VALUE_KEYS, refresh_feeder_template_caches,
 )
@@ -23,9 +23,10 @@ FEEDER_ROWS = [
 def _model():
     return SimpleNamespace(
         topo=SimpleNamespace(traces=[
-            SimpleNamespace(feeder_key="F1 - NORTH"),
-            SimpleNamespace(feeder_key="F2 - SOUTH"),
+            SimpleNamespace(feeder_key="F1 - NORTH", switch_nodes=set()),
+            SimpleNamespace(feeder_key="F2 - SOUTH", switch_nodes=set()),
         ]),
+        net=SimpleNamespace(switches=[]),
         placement=SimpleNamespace(
             ranking=SimpleNamespace(rows=[]),
             economics=SimpleNamespace(ens_before_kwh={}, ens_after_kwh={},
@@ -180,8 +181,37 @@ def test_sectionalizer_docx_export_uses_selected_feeder_end_to_end():
          "best_eens_kwh_per_year": 1100,
          "best": {"selected": [{"node": "SOUTH-SW", "coord": [200, 300]}]}},
     ]
+    model.topo.traces[0].switch_nodes = {"R1", "S1", "R1B", "S1B"}
+    model.topo.traces[1].switch_nodes = {"R2", "S2"}
+    model.topo.traces[0].source_node = "SRC1"
+    model.topo.traces[0].nodes = {"SRC1", "R1", "NORTH-SW"}
+    model.topo.traces[0].edges = {"f1-e1", "f1-e2"}
+    model.topo.traces[1].source_node = "SRC2"
+    model.topo.traces[1].nodes = {"SRC2", "R2", "SOUTH-SW"}
+    model.topo.traces[1].edges = {"f2-e1", "f2-e2"}
+    model.topo.graph = SimpleNamespace(adj={
+        "SRC1": [("R1", "f1-e1")],
+        "R1": [("SRC1", "f1-e1"), ("NORTH-SW", "f1-e2")],
+        "NORTH-SW": [("R1", "f1-e2")],
+        "SRC2": [("R2", "f2-e1")],
+        "R2": [("SRC2", "f2-e1"), ("SOUTH-SW", "f2-e2")],
+        "SOUTH-SW": [("R2", "f2-e2")],
+    }, nodes={})
+    model.net.switches = [
+        SimpleNamespace(family="recloser", node_id="R1", feeder_name="F1 - NORTH"),
+        SimpleNamespace(family="sectionalizer", node_id="S1", feeder_name="F1 - NORTH"),
+        SimpleNamespace(family="recloser", node_id="R1B", feeder_name="F1 - NORTH"),
+        SimpleNamespace(family="sectionalizer", node_id="S1B", feeder_name="F1 - NORTH"),
+        SimpleNamespace(family="recloser", node_id="R2", feeder_name="F2 - SOUTH"),
+        SimpleNamespace(family="sectionalizer", node_id="S2", feeder_name="F2 - SOUTH"),
+    ]
+    model.node_coord = lambda node: {"R1": (11, 21), "R2": (190, 290)}.get(node)
     template = (Path(__file__).resolve().parents[2]
-                / "نمونه دفترچه مطالعات سکسیونر.docx")
+                / "نمونه دفترچه مطالعات سکشنالایزر.docx")
+    assert {
+        "موقعیت نصب سکشنالایزر", "تعداد ریکلوزر فیدر",
+        "تعداد سکشنالایزر فیدر", "موقعیت ریکلوزر بالادست",
+    } <= set(extract_variables(str(template)))
     with TemporaryDirectory() as tmp:
         output = Path(tmp) / "sectionalizer-report.docx"
         apply_template(str(template), str(output),
@@ -189,14 +219,25 @@ def test_sectionalizer_docx_export_uses_selected_feeder_end_to_end():
                        study_model=model)
         exported = Document(str(output))
 
+    all_text = "\\n".join(p.text for p in exported.paragraphs)
+    assert "200, 300" in all_text  # proposed sectionalizer position
+    assert "190, 290" in all_text  # the one feeder-specific upstream recloser
+    assert "{موقعیت نصب سکشنالایزر}" not in all_text
+    assert "{تعداد ریکلوزر فیدر}" not in all_text
+    assert "{تعداد سکشنالایزر فیدر}" not in all_text
+    assert "{موقعیت ریکلوزر بالادست}" not in all_text
+    assert " 1 رله ریکلوزر" in all_text
+    assert " 1 سکشنالایزر نیز" in all_text
+
     spec = exported.tables[0]
     assert spec.cell(1, 0).text == "F2 - SOUTH"
     assert spec.cell(1, 1).text == "SOUTH"
-    metrics = exported.tables[1]
+    metrics = exported.tables[2]
     assert metrics.cell(1, 0).text == "F2 - SOUTH"
     assert metrics.cell(1, 3).text == "2.20"
     assert metrics.cell(1, 4).text == "1.10"
-    assert metrics.cell(1, 6).text == "200, 300"
+    assert metrics.cell(1, 6).text == "200"
+    assert metrics.cell(1, 7).text == "300"
 
 
 def test_feeder_refresh_updates_sectionalizer_cache_across_template_round_trip():
@@ -207,12 +248,17 @@ def test_feeder_refresh_updates_sectionalizer_cache_across_template_round_trip()
     caches = {
         "recloser": {"یادداشت شخصی": "recloser note", "EENS پایه": "1.00"},
         "sectionalizer": {"یادداشت شخصی": "sectionalizer note", "EENS پایه": "9.00",
-                          "مختصات کلیدی پیشنهادی": "old coordinate"},
+                          "مختصات کلیدی پیشنهادی": "old coordinate",
+                          "تعداد ریکلوزر فیدر": "4"},
     }
     generated = {
         "EENS پایه": "2.20",
         "مختصات کلیدی پیشنهادی": "200, 300",
         "تعداد کلید": "1",
+        "موقعیت نصب سکشنالایزر": "200, 300",
+        "تعداد ریکلوزر فیدر": "1",
+        "تعداد سکشنالایزر فیدر": "1",
+        "موقعیت ریکلوزر بالادست": "190, 290",
         "__main_feeder_key": "F2 - SOUTH",
     }
 
@@ -224,6 +270,9 @@ def test_feeder_refresh_updates_sectionalizer_cache_across_template_round_trip()
     assert caches["recloser"]["EENS پایه"] == "2.20"
     assert caches["sectionalizer"]["EENS پایه"] == "2.20"
     assert caches["sectionalizer"]["مختصات کلیدی پیشنهادی"] == "200, 300"
+    assert caches["sectionalizer"]["تعداد ریکلوزر فیدر"] == "1"
+    assert caches["sectionalizer"]["موقعیت نصب سکشنالایزر"] == "200, 300"
+    assert caches["sectionalizer"]["موقعیت ریکلوزر بالادست"] == "190, 290"
     assert visible["مختصات کلیدی پیشنهادی"] == "200, 300"
     assert caches["recloser"]["یادداشت شخصی"] == "recloser note"
     assert caches["sectionalizer"]["یادداشت شخصی"] == "sectionalizer note"
